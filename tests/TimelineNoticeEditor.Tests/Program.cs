@@ -23,7 +23,8 @@ internal static partial class Program
         {
             artifacts = Path.GetFullPath(Path.Combine("artifacts", "tests-" + Guid.NewGuid().ToString("N")));
             Directory.CreateDirectory(artifacts);
-            XmlSafety(); Images(); Languages(); UpdateSafety(); OverlayStability(); SettingsPersistence(); Lifecycle(); PreviewResources(); UpdateLaunch(); UpdateNetwork(); HostedLanguage();
+            if (args.Contains("--measure-timeline")) { MeasureTimeline(); return 0; }
+            XmlSafety(); TimelineRegression(); Images(); Languages(); UpdateSafety(); OverlayStability(); SettingsPersistence(); Lifecycle(); PreviewResources(); UpdateLaunch(); UpdateNetwork(); HostedLanguage();
             if (args.Contains("--ui")) { Ui(); PreviewActiveBudget(); }
             var at = Array.IndexOf(args, "--timeline"); if (at >= 0) Integration(args[at + 1]);
             if (args.Contains("--release")) ReleaseIntegration();
@@ -128,13 +129,19 @@ internal static partial class Program
                 var firstWindow = StateField<PreviewWindow>(first, "Window"); var secondWindow = StateField<PreviewWindow>(second, "Window");
                 Check(firstWindow != null && secondWindow != null && firstWindow.Opacity == 1 && secondWindow.Opacity == 1, "two independent previews shown");
                 var firstHandle = new WindowInteropHelper(firstWindow).Handle; var secondHandle = new WindowInteropHelper(secondWindow).Handle;
+                var filter = (TextBox)typeof(EditorControl).GetField("filter", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(editor);
+                var copies = editor.CanvasCopies;
+                filter.Text = "preview image"; filter.Text = "";
+                Check(checklist.CheckedItems.Count == 2 && list.SelectedIndex == 0 && editor.CanvasCopies == copies, "matching filters keep both checks and the selected canvas");
                 list.SelectedIndex = 1; Pump(50); var firstX = firstWindow.Left; position.Value += 25;
                 Check(firstWindow.Left == firstX && secondWindow.Left == (double)position.Value, "numeric edit changes selected preview only");
                 typeof(EditorControl).GetMethod("MovePreview", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(editor, new object[] { first, 123d, 234d });
                 Check(firstWindow.Left == 123 && secondWindow.Left == (double)position.Value && list.SelectedIndex == 1, "dragging unselected preview edits its own notice");
                 checklist.SetItemChecked(0, false); Check(firstWindow.Opacity == 0 && secondWindow.Opacity == 1, "one preview can be hidden independently");
                 checklist.SetItemChecked(0, true); Check(new WindowInteropHelper(firstWindow).Handle == firstHandle && firstWindow.Opacity == 1, "preview toggle preserves handle");
+                copies = editor.CanvasCopies;
                 saveXml.PerformClick();
+                Check(editor.CanvasCopies == copies && checklist.CheckedItems.Count == 2 && list.SelectedIndex == 1, "save keeps canvas, selection and checked previews");
                 var saved = Document(file); Check(saved.Notices[0].Get("left") == "123" && saved.Notices[1].Get("left") == position.Value.ToString("0.###", CultureInfo.InvariantCulture), "multiple edits saved together");
                 Check(new WindowInteropHelper(firstWindow).Handle == firstHandle && new WindowInteropHelper(secondWindow).Handle == secondHandle && firstWindow.Opacity == 1 && secondWindow.Opacity == 1, "save preserves active preview windows");
                 Check(Directory.GetFiles(Path.GetDirectoryName(file)).Length == 2, "UI save creates no sidecar files in timeline directory");

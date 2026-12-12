@@ -96,7 +96,7 @@ namespace TimelineNoticeEditor
             locked.CheckedChanged += (s, e) => { foreach (var state in previews.Values) UpdatePreview(state); };
             detailView.CheckedChanged += (s, e) => { canvas.DetailView = detailView.Checked; canvas.Invalidate(); };
             canvas.Moved += MoveNotice;
-            reset.Click += (s, e) => { if (selected == null) return; selected.Changes.Clear(); FillValues(); Render(); UpdateButtons(); notices.Invalidate(); };
+            reset.Click += (s, e) => { if (selected == null) return; selected.Reset(); FillValues(); Render(); UpdateButtons(); notices.Invalidate(); };
             save.Click += (s, e) => Save();
             reload.Click += (s, e) => { if (document != null) Open(document.File.PathName); };
             remote.Click += (s, e) => { if (selected != null) LoadImage(selected, true); };
@@ -149,18 +149,38 @@ namespace TimelineNoticeEditor
             foreach (var state in previews.Values) { ReleaseState(state); state.Window?.Close(); }
             previews.Clear(); selected = null; document = null; notices.Items.Clear(); UpdateButtons();
         }
-        private void PopulateNotices()
+        private void PopulateNotices(bool afterSave = false)
         {
-            var previous = selected; populating = true; notices.Items.Clear();
-            if (document != null) notices.Items.AddRange(document.Notices.Where(n => n.ToString().IndexOf(filter.Text, StringComparison.CurrentCultureIgnoreCase) >= 0).Cast<object>().ToArray());
-            for (int i = 0; i < notices.Items.Count; i++) { PreviewState state; if (previews.TryGetValue(((Notice)notices.Items[i]).Id, out state)) notices.SetItemChecked(i, state.Enabled); }
-            if (previous != null && notices.Items.Contains(previous)) notices.SelectedItem = previous; else if (notices.Items.Count > 0) notices.SelectedIndex = 0;
-            populating = false; SelectNotice();
+            string query = filter.Text;
+            var rows = document == null ? Array.Empty<Notice>() : query.Length == 0
+                ? document.Notices.ToArray()
+                : document.Notices.Where(n => n.ToString().IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0).ToArray();
+            populating = true;
+            notices.BeginUpdate();
+            try
+            {
+                notices.Items.Clear();
+                notices.Items.AddRange(rows);
+                int index = 0;
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    if (rows[i] == selected) index = i;
+                    PreviewState state;
+                    if (previews.TryGetValue(rows[i].Id, out state) && state.Enabled) notices.SetItemChecked(i, true);
+                }
+                if (rows.Length != 0) notices.SelectedIndex = index;
+            }
+            finally { populating = false; notices.EndUpdate(); }
+            if (!afterSave && selected != null && selected == notices.SelectedItem && rendered != null) return;
+            SelectNotice();
         }
         private void SelectNotice()
         {
-            if (populating) return; selected = notices.SelectedItem as Notice;
-            SetCanvas(null); FillValues(); UpdateLabels(); UpdateButtons();
+            if (populating) return;
+            var next = notices.SelectedItem as Notice;
+            if (next == null || next != selected) SetCanvas(null);
+            selected = next;
+            FillValues(); UpdateLabels(); UpdateButtons();
             populating = true; preview.Checked = selected != null && State(selected).Enabled; populating = false;
             TrimHidden(false);
             if (selected != null) { State(selected).LastUse = ++useClock; LoadImage(selected, false); }
@@ -213,8 +233,7 @@ namespace TimelineNoticeEditor
             state.LastUse = ++useClock;
             populating = true;
             if (selected == notice) preview.Checked = enabled;
-            int index = notices.Items.IndexOf(notice);
-            if (updateList && index >= 0) notices.SetItemChecked(index, enabled);
+            if (updateList && notices.SelectedItem == notice) notices.SetItemChecked(notices.SelectedIndex, enabled);
             populating = false;
             if (enabled) { if (!state.Loaded) LoadImage(notice, false); else RenderState(state); }
             else UpdatePreview(state);
@@ -296,7 +315,7 @@ namespace TimelineNoticeEditor
         }
         internal void ProcessPreviewWork(object sender, EventArgs e)
         {
-            if (closing) return;
+            if (closing || (activeLoad != null && !activeLoad.IsCompleted)) return;
             if (activeLoad?.IsCompleted == true)
             {
                 var state = activeState;
@@ -357,7 +376,8 @@ namespace TimelineNoticeEditor
             {
                 double size = Notice.Number(state.Notice.Get("scale"), document.Default(state.Notice, "scale", 1));
                 string missing = state.Image == null ? T("MissingImage", state.Notice.Get("image")) : "";
-                if (state.Rendered == null || state.RenderRevision != state.ImageRevision || state.RenderScale != size || state.RenderText != missing)
+                bool changed = state.Rendered == null || state.RenderRevision != state.ImageRevision || state.RenderScale != size || state.RenderText != missing;
+                if (changed)
                 {
                     lease = Reserve(NoticePreview.RenderBytes(state.Image, size));
                     if (lease == null) { Status("PreviewBudgetFull"); return; }
@@ -370,9 +390,9 @@ namespace TimelineNoticeEditor
                 else SkippedRenders++;
                 if (state.Notice == selected)
                 {
-                    imagePath.Text = state.Path; SetCanvas(state.Rendered); UpdatePosition();
+                    imagePath.Text = state.Path; SetCanvas(state.Rendered); UpdatePosition(present: !changed);
                 }
-                else UpdatePreview(state);
+                else if (!changed) UpdatePreview(state);
             }
             catch (Exception ex) { Error(ex); }
             finally { lease?.Dispose(); }
@@ -387,21 +407,23 @@ namespace TimelineNoticeEditor
             }
             return new PointF((float)x, (float)y);
         }
-        private void UpdatePosition()
+        private void UpdatePosition(bool present = true)
         {
             if (selected == null) return;
             var state = State(selected); var position = Position(state);
-            canvas.X = position.X; canvas.Y = position.Y; canvas.Invalidate(); UpdatePreview(state);
+            canvas.X = position.X; canvas.Y = position.Y; canvas.Invalidate();
+            if (present) UpdatePreview(state, position);
         }
-        private void UpdatePreview(PreviewState state)
+        private void UpdatePreview(PreviewState state, PointF? knownPosition = null)
         {
             if (state.Enabled && state.Rendered != null && state.Window == null)
             {
                 state.Window = new PreviewWindow();
                 state.Window.Moved += (x, y) => MovePreview(state, x, y);
             }
-            var position = Position(state);
-            state.Window?.Present(state.Rendered, position.X, position.Y, state.Enabled, locked.Checked);
+            if (state.Window == null) return;
+            var position = knownPosition ?? Position(state);
+            state.Window.Present(state.Rendered, position.X, position.Y, state.Enabled, locked.Checked);
         }
         private void MovePreview(PreviewState state, double x, double y)
         {
@@ -419,9 +441,9 @@ namespace TimelineNoticeEditor
                 int index = selected?.Id ?? 1;
                 var backup = document.Save(settings.BackupDirectoryResolver == null ? settings.BackupDirectory : settings.BackupDirectoryResolver());
                 document = new TimelineDocument(document.File.PathName, settings.BackupDirectory);
-                foreach (var state in previews.Values) state.Notice = document.Notices.Single(n => n.Id == state.Notice.Id);
-                selected = document.Notices.FirstOrDefault(n => n.Id == index);
-                PopulateNotices(); Status("SavedXml", backup); UpdateButtons();
+                foreach (var state in previews.Values) state.Notice = document.Notices[state.Notice.Id - 1];
+                selected = document.Notices[index - 1];
+                PopulateNotices(afterSave: true); Status("SavedXml", backup); UpdateButtons();
             }
             catch (Exception ex) { Error(ex); }
         }

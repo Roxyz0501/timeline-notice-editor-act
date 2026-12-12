@@ -17,37 +17,54 @@ namespace TimelineNoticeEditor
     {
         private readonly string timeline, extra;
         internal ImageResolver(string timelinePath, string extraFolder) { timeline = Path.GetDirectoryName(timelinePath); extra = extraFolder; }
-        internal string Resolve(string reference, bool icon)
+        internal string Resolve(string reference, bool icon) => Resolve(reference, icon, CancellationToken.None);
+        internal string Resolve(string reference, bool icon, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(reference)) return null;
             Uri uri;
             if (Uri.TryCreate(reference, UriKind.Absolute, out uri) && !uri.IsFile) return null;
             if (reference.StartsWith(@"\\", StringComparison.Ordinal)) return null;
             if (Path.IsPathRooted(reference)) return System.IO.File.Exists(reference) ? Path.GetFullPath(reference) : null;
             var resource = new DirectoryInfo(timeline);
-            while (resource != null && !Directory.Exists(Path.Combine(resource.FullName, "images")) && !Directory.Exists(Path.Combine(resource.FullName, "icon"))) resource = resource.Parent;
+            while (resource != null && !Directory.Exists(Path.Combine(resource.FullName, "images")) && !Directory.Exists(Path.Combine(resource.FullName, "icon")))
+            {
+                token.ThrowIfCancellationRequested();
+                resource = resource.Parent;
+            }
             var roots = new List<string> { timeline };
             if (resource != null) roots.Add(Path.Combine(resource.FullName, icon ? "icon" : "images"));
             if (!string.IsNullOrWhiteSpace(extra)) roots.Add(extra);
             foreach (var root in roots.Where(Directory.Exists))
             {
+                token.ThrowIfCancellationRequested();
                 var path = Path.GetFullPath(Path.Combine(root, reference));
                 if (System.IO.File.Exists(path)) return path;
                 if (Path.GetFileName(reference) != reference) continue;
                 // Hojoring resources can be nested (for example Action icons/16_Dancer).
-                var matches = Find(root, reference).Take(2).ToArray();
+                // Limit the directory query to the basename; still check actual names
+                // for Win32 short-name matches. Never interpret input as a wildcard.
+                var pattern = reference.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    reference.EndsWith(".", StringComparison.Ordinal) || reference.TrimEnd() != reference ? "*" : reference;
+                var matches = Find(root, reference, pattern, token).Take(2).ToArray();
                 if (matches.Length > 1) throw new InvalidDataException("AmbiguousImage");
                 if (matches.Length == 1) return matches[0];
             }
             return null;
         }
-        private static IEnumerable<string> Find(string root, string filename)
+        private static IEnumerable<string> Find(string root, string filename, string pattern, CancellationToken token)
         {
-            foreach (var file in Directory.EnumerateFiles(root)) if (string.Equals(Path.GetFileName(file), filename, StringComparison.OrdinalIgnoreCase)) yield return file;
+            token.ThrowIfCancellationRequested();
+            foreach (var file in Directory.EnumerateFiles(root, pattern))
+            {
+                token.ThrowIfCancellationRequested();
+                if (string.Equals(Path.GetFileName(file), filename, StringComparison.OrdinalIgnoreCase)) yield return file;
+            }
             foreach (var child in Directory.EnumerateDirectories(root))
             {
+                token.ThrowIfCancellationRequested();
                 if ((System.IO.File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0) continue;
-                foreach (var file in Find(child, filename)) yield return file;
+                foreach (var file in Find(child, filename, pattern, token)) yield return file;
             }
         }
         internal async Task<Tuple<BitmapSource, string>> LoadAsync(string reference, bool icon, bool allowRemote, CancellationToken token, long maxDecodedBytes = 256L * 1024 * 1024)
@@ -55,7 +72,8 @@ namespace TimelineNoticeEditor
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 deadline.CancelAfter(TimeSpan.FromSeconds(12));
-                return await LoadCoreAsync(reference, icon, allowRemote, deadline.Token, maxDecodedBytes).ConfigureAwait(false);
+                try { return await LoadCoreAsync(reference, icon, allowRemote, deadline.Token, maxDecodedBytes).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new IOException("FileProblem"); }
             }
         }
 
@@ -83,10 +101,24 @@ namespace TimelineNoticeEditor
             }
             return await Task.Run(() =>
             {
-                token.ThrowIfCancellationRequested(); var path = Resolve(reference, icon);
+                var path = Resolve(reference, icon, token);
+                token.ThrowIfCancellationRequested();
                 if (path == null) return Tuple.Create<BitmapSource, string>(null, reference);
-                if (new FileInfo(path).Length > 20 * 1024 * 1024) throw new InvalidDataException("ImageTooLarge");
-                return Tuple.Create(Decode(System.IO.File.ReadAllBytes(path), maxDecodedBytes), path);
+                byte[] data;
+                using (var stream = File.OpenRead(path))
+                {
+                    if (stream.Length > 20 * 1024 * 1024) throw new InvalidDataException("ImageTooLarge");
+                    data = new byte[stream.Length];
+                    for (int offset = 0; offset < data.Length;)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var read = stream.Read(data, offset, Math.Min(data.Length - offset, 256 * 1024));
+                        if (read == 0) throw new EndOfStreamException();
+                        offset += read;
+                    }
+                }
+                token.ThrowIfCancellationRequested();
+                return Tuple.Create(Decode(data, maxDecodedBytes), path);
             }, token).ConfigureAwait(false);
         }
         private static BitmapSource Decode(byte[] data, long maxDecodedBytes, int length = -1)
